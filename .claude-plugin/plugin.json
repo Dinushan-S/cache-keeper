@@ -1,0 +1,1 @@
+{ "name": "cache-keeper", "version": "0.2.9", "description": "Prompt-cache band above the prompt in every session, with refresh, keep-warm, handoff and /board" }
