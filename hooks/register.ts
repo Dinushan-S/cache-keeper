@@ -26,23 +26,31 @@ const DROP_AFTER_MS = 24 * 3_600_000
 const BOARD_MAX_ROWS = 8
 const LIMIT_NAMES: Record<string, string> = { five_hour: '5h', seven_day: 'week' }
 const HASTE = 'Cache keep-alive ping. You have no tools. Reply with the single word: ok'
-const PICKUP = 'Read HANDOFF.md (written by the handoff just before /clear) and continue from where it leaves off.'
+const MEM_HANDOFF = 'claude-mem:handoff'
+// claude-mem installed: its own handoff, told to check the memory first.
+const memArgs = (path: string) =>
+  `First check that claude-mem holds this session's latest decisions, results and open work, and save whatever is missing. Then write the handoff to ${path}. Stop there: the chat is cleared and continued automatically.`
+// No claude-mem: the file alone has to carry everything.
+const filePrompt = (path: string) =>
+  `Write a handoff to ${path}, replacing any old one, for a fresh session that has seen none of this chat. Cover: the goal; the current state (what works, what is broken, exact errors); the files that matter and why; what was tried and why it failed; the next steps in order; and any constraints I gave. Be specific, and leave out keys and passwords. Stop there: the chat is cleared and continued automatically.`
+const pickup = (path: string) => `Read ${path} (written by the handoff just before /clear) and continue from where it leaves off.`
 
 export const register: Register = on => {
-  // Handoff button: 'queued' on press, 'running' once the handoff turn starts, then /clear + pickup when it ends.
-  let handoff: 'idle' | 'queued' | 'running' = 'idle'
+  // Handoff button: set on press, `isRunning` once the handoff turn starts, then /clear + pickup when it ends
+  // with a freshly written file. /clear keeps the old chat: "Undo clear" in the app, /resume in the terminal.
+  let handoff: { path: string; since: number; isRunning: boolean } | undefined
   let seenModel = '' // model and effort of the last main-thread request (effort also from tool hooks)
   let seenEffort = ''
   let boardOpen = false // /board toggles every session's list inside the band
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'board', description: 'Show or hide every session\'s prompt cache above the prompt' })
-    const me = await $.session.id()
 
     // Every 15 s: redraw countdowns, and answer a refresh request or a lapsing keep-warm for this session.
     $.clock.every(15_000, () => {
       $.ui.invalidate('ui.render')
       void (async () => {
+        const me = await $.session.id() // read each time: /clear gives the session a new id
         const row = (await $.store.get(KEY(me))) as Row | undefined
         if (!row?.at) return
         const now = await $.clock.now()
@@ -82,18 +90,22 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (handoff === 'queued') handoff = 'running'
+    if (handoff && !e.agentId) handoff.isRunning = true
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (handoff === 'running') {
-      handoff = 'idle'
+    if (handoff?.isRunning && !e.agentId) {
+      const { path, since } = handoff
+      handoff = undefined
+      $.ui.invalidate('ui.render')
       // Not awaited: both queue until the session is idle, which is after this hook returns.
       void (async () => {
+        const isWritten = e.reason === 'answer' && (await $.fs.stat(path).then(s => s.mtimeMs >= since, () => false))
+        if (!isWritten) return $.ui.toast('Handoff stopped: HANDOFF.md was not written, so this chat was not cleared.')
         await $.command.run({ command: 'clear' })
-        await $.prompt.submit({ text: PICKUP, asUser: true })
-      })().catch(err => $.ui.toast(`Handoff /clear failed: ${String(err)}`))
+        await $.prompt.submit({ text: pickup(path), asUser: true })
+      })().catch(err => $.ui.toast(`Handoff failed: ${String(err)}`))
     }
     return next(e)
   })
@@ -146,14 +158,22 @@ export const register: Register = on => {
     ].filter(Boolean)
 
     const onHandoff = async () => {
-      if (handoff !== 'idle') return
-      // Prefer claude-mem's handoff (writes HANDOFF.md); fall back to any other handoff command.
-      const names = (await $.command.list()).map(c => c.name)
-      const cmd = names.find(n => n === 'claude-mem:handoff') ?? names.find(n => n.endsWith('handoff'))
-      if (!cmd) return $.ui.toast('No handoff command installed.')
-      handoff = 'queued'
+      if (handoff) return
+      const path = `${await $.session.root()}/HANDOFF.md`
+      handoff = { path, since: await $.clock.now(), isRunning: false }
       $.ui.invalidate('ui.render')
-      await $.command.run({ command: cmd })
+      try {
+        const hasMem = (await $.command.list()).some(c => c.name === MEM_HANDOFF)
+        if (hasMem) await $.command.run({ command: MEM_HANDOFF, args: memArgs(path) })
+        else {
+          const { drop } = await $.prompt.submit({ text: filePrompt(path), asUser: true })
+          if (drop) throw new Error(drop)
+        }
+      } catch (err) {
+        handoff = undefined
+        $.ui.invalidate('ui.render')
+        $.ui.toast(`Handoff failed: ${String(err)}`)
+      }
     }
 
     // h() is the JSX factory, called directly so the module stays a .ts file.
@@ -166,7 +186,7 @@ export const register: Register = on => {
             h(Button, { key: 'keep', label: kept ? 'stop keep' : 'keep 3h', hotkey: 'k', onPress: () => act($, me, 'keep') }),
           ]
         : []),
-      h(Button, { key: 'handoff', label: handoff === 'idle' ? 'handoff' : 'handing off…', hotkey: 'h', onPress: onHandoff }),
+      h(Button, { key: 'handoff', label: handoff ? 'handing off…' : 'handoff', hotkey: 'h', onPress: onHandoff }),
     )
     if (!boardOpen) return main as RenderElement
 

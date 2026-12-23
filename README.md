@@ -24,7 +24,10 @@ In the desktop app: click **+** next to the prompt box, then **Plugins**, **Add 
 
 - **refresh**: renews this session's cache now.
 - **keep 3h**: renews the cache automatically for 3 hours while the session is open. It stops early if the pings would cost more than half a rewrite.
-- **handoff**: runs your installed handoff command, then `/clear`, then asks Claude to continue from `HANDOFF.md`. It needs a handoff command, such as the one in claude-mem.
+- **handoff**: Claude writes `HANDOFF.md` in your project folder, then the mod runs `/clear` and asks Claude to continue from that file in the fresh chat.
+  - With [claude-mem](https://github.com/thedotmack/claude-mem), Claude first checks that its memory is up to date, then uses claude-mem's own handoff. Without it, nothing else is needed.
+  - Your old chat is kept: use **Undo clear** in the desktop app or `/resume` in the terminal. If `HANDOFF.md` wasn't written, the chat is not cleared.
+  - `HANDOFF.md` is a scratch file that is overwritten each time, so you may want it in `.gitignore`.
 - `/board`: shows or hides your other sessions, each with its own refresh and keep buttons.
 
 Refresh and keep send small requests to Claude, which count toward your own usage. Dollar figures are estimates.

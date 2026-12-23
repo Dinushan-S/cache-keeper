@@ -30,27 +30,66 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
-test('handoff button runs the handoff, then /clear and the pickup prompt once that turn ends', async ($, on) => {
+// Presses handoff, plays the turn it starts, and returns what the mod ran, sent and said.
+async function handOff($: any, on: any, o: { commands: string[]; mtimeMs?: number; reason?: string; agentId?: string }) {
   seed(on, { id: 'me', label: 'x', at: NOW - 60_000, ttl: '1h', tokens: 130_000 })
-  const ran: string[] = []
+  const ran: { command: string; args?: string }[] = []
   const sent: string[] = []
-  on('ui.toast', () => ({ value: undefined }) as never)
-  on('command.list', () => ({ value: [{ name: 'handoff:handoff' }, { name: 'claude-mem:handoff' }] as never }))
-  on('command.run', (_, e) => { ran.push(e.command); return {} })
-  on('prompt.submit', (_, e) => { sent.push(e.text); return { text: e.text } as never })
-  on('turn.start', (_, e) => ({ turnId: e.turnId }))
-  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const toasts: string[] = []
+  on('session.root', () => ({ value: '/proj' }))
+  on('fs.stat', () => {
+    if (o.mtimeMs === undefined) throw new Error('ENOENT')
+    return { value: { kind: 'file', size: 1, mtimeMs: o.mtimeMs, isLink: false } }
+  })
+  on('ui.toast', (_: unknown, e: any) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
+  on('command.list', () => ({ value: o.commands.map(name => ({ name })) }))
+  on('command.run', (_: unknown, e: any) => { ran.push({ command: e.command, args: e.args }); return {} })
+  on('prompt.submit', (_: unknown, e: any) => { sent.push(e.text); return { text: e.text } })
+  on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
 
-  const ui = await $.ui.mount({ plugin: 'cache-keeper', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, rows: 10 } as never })
+  const ui = await $.ui.mount({ plugin: 'cache-keeper', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, rows: 10 } })
   await ui.press({ key: 'handoff' })
-  expect(ran).toEqual(['claude-mem:handoff'])
   await ui.unmount()
-
-  await $.turn.start({ text: '/claude-mem:handoff', turnId: 't1' } as never)
-  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  const agent = o.agentId ? { agentId: o.agentId } : {}
+  await $.turn.start({ text: 'x', turnId: 't1', ...agent })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: o.reason === 'aborted', turnId: 't1', reason: o.reason ?? 'answer', ...agent })
   await new Promise(r => setTimeout(r, 50))
-  expect(ran).toEqual(['claude-mem:handoff', 'clear'])
-  expect(sent[0]).toContain('HANDOFF.md')
+  return { ran, sent, toasts, commands: ran.map(r => r.command) }
+}
+
+test('handoff with claude-mem: its handoff runs, then /clear and the pickup prompt', async ($, on) => {
+  const r = await handOff($, on, { commands: ['handoff:handoff', 'claude-mem:handoff'], mtimeMs: NOW + 1 })
+  expect(r.commands).toEqual(['claude-mem:handoff', 'clear'])
+  expect(r.ran[0]!.args).toContain('/proj/HANDOFF.md')
+  expect(r.sent.length).toBe(1)
+  expect(r.sent[0]).toContain('Read /proj/HANDOFF.md')
+})
+
+test('handoff without claude-mem: Claude is asked to write the file, then /clear and the pickup prompt', async ($, on) => {
+  const r = await handOff($, on, { commands: ['other:handoff'], mtimeMs: NOW + 1 })
+  expect(r.commands).toEqual(['clear'])
+  expect(r.sent.length).toBe(2)
+  expect(r.sent[0]).toContain('Write a handoff to /proj/HANDOFF.md')
+  expect(r.sent[1]).toContain('Read /proj/HANDOFF.md')
+})
+
+for (const [why, o] of [
+  ['the file is missing', {}],
+  ['the file is an old one', { mtimeMs: NOW - 1 }],
+  ['the turn was interrupted', { mtimeMs: NOW + 1, reason: 'aborted' }],
+] as const) {
+  test(`the chat is not cleared when ${why}`, async ($, on) => {
+    const r = await handOff($, on, { commands: ['claude-mem:handoff'], ...o })
+    expect(r.commands).toEqual(['claude-mem:handoff'])
+    expect(r.sent).toEqual([])
+    expect(r.toasts.join()).toContain('not cleared')
+  })
+}
+
+test('a subagent finishing does not clear the chat', async ($, on) => {
+  const r = await handOff($, on, { commands: ['claude-mem:handoff'], mtimeMs: NOW + 1, agentId: 'a1' })
+  expect(r.commands).toEqual(['claude-mem:handoff'])
 })
 
 test('a new chat shows the band before its first message', async ($, on) => {
